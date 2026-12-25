@@ -50,6 +50,9 @@ fn fragment(
 @if(!MESHLET_MESH_MATERIAL_PASS && !BINDLESS)
     let normal_map_scale = pbr_bindings::material.normal_map_scale;
 
+@if(OCTAHEDRAL_SHADOW_MAP_CLIP_EMULATION)
+    prepass_io::octahedral_shadow_clip(in);
+
     // If we're in the crossfade section of a visibility range, conditionally
     // discard the fragment according to the visibility pattern.
 @if(!MESHLET_MESH_MATERIAL_PASS && VISIBILITY_RANGE_DITHER)
@@ -157,6 +160,9 @@ fn fragment(
 @else
 @fragment
 fn fragment(in: prepass_io::VertexOutput) {
+@if(OCTAHEDRAL_SHADOW_MAP_CLIP_EMULATION)
+    prepass_io::octahedral_shadow_clip(in);
+
     // If we're in the crossfade section of a visibility range, conditionally
     // discard the fragment according to the visibility pattern.
 @if(VISIBILITY_RANGE_DITHER)

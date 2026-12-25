@@ -19,7 +19,7 @@ use bevy_render::{
     render_resource::*,
     renderer::{RenderDevice, RenderQueue},
     texture::{CachedTexture, TextureCache},
-    view::{ExtractedView, ViewUniform, ViewUniforms},
+    view::{ExtractedView, ViewInstanceMultiplier, ViewUniform, ViewUniforms},
 };
 use binding_types::*;
 use core::iter;
@@ -516,6 +516,7 @@ pub fn prepare_meshlet_per_frame_resources(
         Option<&ExtractedCamera>,
         Option<&RenderLayers>,
         AnyOf<(&Camera3d, &ShadowView)>,
+        Option<&ViewInstanceMultiplier>,
     )>,
     mut texture_cache: ResMut<TextureCache>,
     render_queue: Res<RenderQueue>,
@@ -557,7 +558,15 @@ pub fn prepare_meshlet_per_frame_resources(
         }
     };
 
-    for (view_entity, view, resolution_override, camera, render_layers, (_, shadow_view)) in &views
+    for (
+        view_entity,
+        view,
+        resolution_override,
+        camera,
+        render_layers,
+        (_, shadow_view),
+        instance_multiplier,
+    ) in &views
     {
         // The visibility buffer spans the target from (0, 0) to the far corner of
         // the main pass viewport, so pixel coordinates match the depth texture.
@@ -727,7 +736,9 @@ pub fn prepare_meshlet_per_frame_resources(
             .create_buffer_with_data(&BufferInitDescriptor {
                 label: Some("meshlet_visibility_buffer_hardware_raster_indirect_args"),
                 contents: DrawIndirectArgs {
-                    vertex_count: 128 * 3,
+                    vertex_count: 128
+                        * 3
+                        * instance_multiplier.map_or(1, |multiplier| multiplier.0),
                     instance_count: 0,
                     first_vertex: 0,
                     first_instance: 0,
@@ -736,11 +747,18 @@ pub fn prepare_meshlet_per_frame_resources(
                 usage: BufferUsages::STORAGE | BufferUsages::INDIRECT,
             });
 
+        // Point light shadow views, the only views that draw each instance more
+        // than once, don't occlusion cull, so their depth pyramid is never used.
+        let depth_pyramid_rect = if instance_multiplier.is_some() {
+            URect::from_corners(UVec2::ZERO, UVec2::ONE)
+        } else {
+            URect::from_corners(main_pass_viewport.xy(), raster_size)
+        };
         let depth_pyramid = ViewDepthPyramid::new(
             &render_device,
             &mut texture_cache,
             &resource_manager.depth_pyramid_dummy_texture,
-            URect::from_corners(main_pass_viewport.xy(), raster_size),
+            depth_pyramid_rect,
             "meshlet_depth_pyramid",
             "meshlet_depth_pyramid_texture_view",
         );

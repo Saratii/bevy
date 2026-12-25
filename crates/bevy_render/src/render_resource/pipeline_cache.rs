@@ -254,12 +254,7 @@ impl PipelineCache {
         #[cfg(all(feature = "webgl", target_family = "wasm", not(feature = "webgpu")))]
         {
             global_shader_defs.push("NO_ARRAY_TEXTURES_SUPPORT".into());
-            global_shader_defs.push("NO_CUBE_ARRAY_TEXTURES_SUPPORT".into());
             global_shader_defs.push("SIXTEEN_BYTE_ALIGNMENT".into());
-        }
-
-        if cfg!(target_abi = "sim") {
-            global_shader_defs.push("NO_CUBE_ARRAY_TEXTURES_SUPPORT".into());
         }
 
         let cache = device

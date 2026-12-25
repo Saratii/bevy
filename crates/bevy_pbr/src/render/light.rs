@@ -1,12 +1,9 @@
 use crate::*;
 use alloc::sync::Arc;
 use bevy_asset::UntypedAssetId;
-use bevy_camera::primitives::{
-    face_index_to_name, CascadesFrusta, CubeMapFace, CubemapFrusta, Frustum, CUBE_MAP_FACES,
-};
+use bevy_camera::primitives::{CascadesFrusta, Frustum};
 use bevy_camera::visibility::{
-    CascadesVisibleEntities, CubemapVisibleEntities, RenderLayers, ViewVisibility,
-    VisibleMeshEntities,
+    CascadesVisibleEntities, RenderLayers, ViewVisibility, VisibleMeshEntities,
 };
 use bevy_camera::{Camera, Camera3d, RenderTarget, ShadowLodOrigin};
 use bevy_color::ColorToComponents;
@@ -54,7 +51,7 @@ use bevy_render::{
     batching::gpu_preprocessing::{GpuPreprocessingMode, GpuPreprocessingSupport},
     camera::SortedCameras,
     mesh::allocator::MeshAllocator,
-    view::{NoIndirectDrawing, RetainedViewEntity},
+    view::{NoIndirectDrawing, RetainedViewEntity, ViewInstanceMultiplier},
 };
 use bevy_render::{
     mesh::RenderMesh,
@@ -67,7 +64,7 @@ use bevy_render::{
     Extract,
 };
 use bevy_shape::{HalfSpace, ViewFrustum};
-use bevy_transform::{components::GlobalTransform, prelude::Transform};
+use bevy_transform::components::GlobalTransform;
 use bevy_utils::default;
 use core::{any::TypeId, hash::Hash, mem, ops::Range};
 use decal::clustered::RenderClusteredDecals;
@@ -326,20 +323,18 @@ pub fn extract_lights(
                 Entity,
                 RenderEntity,
                 &PointLight,
-                &CubemapVisibleEntities,
+                &VisibleMeshEntities,
                 &GlobalTransform,
                 &ViewVisibility,
-                &CubemapFrusta,
                 Option<&RenderLayers>,
                 Option<&VolumetricLight>,
             ),
             Or<(
                 Changed<PointLight>,
-                Changed<CubemapVisibleEntities>,
+                Changed<VisibleMeshEntities>,
                 Changed<GlobalTransform>,
                 Changed<ViewVisibility>,
                 Changed<RenderLayers>,
-                Changed<CubemapFrusta>,
                 Changed<VolumetricLight>,
             )>,
         >,
@@ -442,13 +437,9 @@ pub fn extract_lights(
         commands.insert_resource(directional_light_shadow_map.clone());
     }
 
-    // This is the point light shadow map texel size for one face of the cube as a distance of 1.0
-    // world unit from the light.
-    // point_light_texel_size = 2.0 * 1.0 * tan(PI / 4.0) / cube face width in texels
-    // PI / 4.0 is half the cube face fov, tan(PI / 4.0) = 1.0, so this simplifies to:
-    // point_light_texel_size = 2.0 / cube face width in texels
-    // NOTE: When using various PCF kernel sizes, this will need to be adjusted, according to:
-    // https://catlikecoding.com/unity/tutorials/custom-srp/point-and-spot-shadows/
+    // The size of a point light shadow map texel along the light's axes at a distance of 1.0 world
+    // unit from the light. The octahedral map covers [-1, 1] with `size` texels in those
+    // directions. The shader scales this up to the largest texel size, at the octant centers.
     let point_light_texel_size = 2.0 / point_light_shadow_map.size as f32;
 
     all_lights_found.clear();
@@ -457,10 +448,9 @@ pub fn extract_lights(
         main_entity,
         render_entity,
         point_light,
-        cubemap_visible_entities,
+        visible_entities,
         transform,
         view_visibility,
-        frusta,
         maybe_render_layers,
         volumetric_light,
     ) in point_lights.iter()
@@ -473,7 +463,6 @@ pub fn extract_lights(
         }
 
         if point_light.shadow_maps_enabled {
-            // Fetch or create the visible entities for each cubemap face.
             let (
                 mut render_extracted_shadow_map_visible_entities,
                 mut render_shadow_map_visible_entities,
@@ -494,55 +483,41 @@ pub fn extract_lights(
 
             all_lights_found.insert(render_entity);
 
-            for face_index in 0..6 {
-                let retained_view_entity = RetainedViewEntity {
-                    main_entity: MainEntity::from(main_entity),
-                    auxiliary_entity: None,
-                    subview_index: face_index,
-                };
-                render_shadow_map_visible_entities
-                    .subviews
-                    .entry(retained_view_entity)
-                    .or_insert_with(|| (system_change_tick.this_run(), Default::default()));
+            let retained_view_entity = RetainedViewEntity {
+                main_entity: MainEntity::from(main_entity),
+                auxiliary_entity: None,
+                subview_index: 0,
+            };
+            render_shadow_map_visible_entities
+                .subviews
+                .entry(retained_view_entity)
+                .or_insert_with(|| (system_change_tick.this_run(), Default::default()));
 
-                // Extract the visible entities to the list for this face.
-                let extracted_entities = &mut render_extracted_shadow_map_visible_entities
-                    .subviews
-                    .entry(retained_view_entity)
-                    .or_default()
-                    .classes
-                    .entry(TypeId::of::<Mesh3d>())
-                    .or_default()
-                    .entities;
-                extracted_entities.clear();
-                let visible_mesh_entities = cubemap_visible_entities.get(face_index as usize);
-                extracted_entities.extend(visible_mesh_entities.entities.iter().map(
-                    |main_entity| {
-                        let render_entity = match mapper.get(*main_entity) {
-                            Ok(render_entity) => **render_entity,
-                            Err(_) => Entity::PLACEHOLDER,
-                        };
-                        (render_entity, MainEntity::from(*main_entity))
-                    },
-                ));
-            }
+            let extracted_entities = &mut render_extracted_shadow_map_visible_entities
+                .subviews
+                .entry(retained_view_entity)
+                .or_default()
+                .classes
+                .entry(TypeId::of::<Mesh3d>())
+                .or_default()
+                .entities;
+            extracted_entities.clear();
+            extracted_entities.extend(visible_entities.entities.iter().map(|main_entity| {
+                let render_entity = match mapper.get(*main_entity) {
+                    Ok(render_entity) => **render_entity,
+                    Err(_) => Entity::PLACEHOLDER,
+                };
+                (render_entity, MainEntity::from(*main_entity))
+            }));
 
             // Clear out visible entity lists corresponding to subviews that no
             // longer exist.
             render_extracted_shadow_map_visible_entities
                 .subviews
-                .retain(|view_entity, _| {
-                    view_entity.main_entity.entity() == main_entity
-                        && view_entity.auxiliary_entity.is_none()
-                        && view_entity.subview_index < 6
-                });
+                .retain(|view_entity, _| retained_view_entity == *view_entity);
             render_shadow_map_visible_entities
                 .subviews
-                .retain(|view_entity, _| {
-                    view_entity.main_entity.entity() == main_entity
-                        && view_entity.auxiliary_entity.is_none()
-                        && view_entity.subview_index < 6
-                });
+                .retain(|view_entity, _| retained_view_entity == *view_entity);
 
             let mut entity_commands = commands.entity(render_entity);
             entity_commands.insert((
@@ -579,7 +554,6 @@ pub fn extract_lights(
         };
         entity_commands.insert((
             extracted_point_light,
-            (*frusta).clone(),
             MainEntity::from(main_entity),
             maybe_render_layers.unwrap_or_default().clone(),
         ));
@@ -1014,7 +988,6 @@ pub enum LightEntity {
     },
     Point {
         light_entity: Entity,
-        face_index: usize,
     },
     Spot {
         light_entity: Entity,
@@ -1067,13 +1040,12 @@ pub fn prepare_lights(
             &ExtractedPointLight,
             &mut PointAndSpotLightViewEntities,
             &RenderLayers,
-            AnyOf<(&CubemapFrusta, &Frustum)>,
+            Option<&Frustum>,
         )>,
         Query<
             (),
             Or<(
                 Changed<ExtractedPointLight>,
-                Changed<CubemapFrusta>,
                 Changed<Frustum>,
                 Changed<RenderLayers>,
             )>,
@@ -1108,12 +1080,6 @@ pub fn prepare_lights(
         return;
     };
 
-    // Pre-calculate for PointLights
-    let cube_face_rotations = CUBE_MAP_FACES
-        .iter()
-        .map(|CubeMapFace { target, up }| Transform::IDENTITY.looking_at(*target, *up))
-        .collect::<Vec<_>>();
-
     global_clusterable_object_meta.entity_to_index.clear();
 
     let mut point_light_entities: Vec<_> = point_lights
@@ -1135,16 +1101,8 @@ pub fn prepare_lights(
         feature = "webgpu"
     ))]
     let max_texture_array_layers = render_device.limits().max_texture_array_layers as usize;
-    #[cfg(any(
-        not(feature = "webgl"),
-        not(target_family = "wasm"),
-        feature = "webgpu"
-    ))]
-    let max_texture_cubes = max_texture_array_layers / 6;
     #[cfg(all(feature = "webgl", target_family = "wasm", not(feature = "webgpu")))]
     let max_texture_array_layers = 1;
-    #[cfg(all(feature = "webgl", target_family = "wasm", not(feature = "webgpu")))]
-    let max_texture_cubes = 1;
 
     // When storage buffers are available, rect lights are clustered.
     // Otherwise they fall back to a non-clustered uniform capped at `MAX_RECT_LIGHTS`.
@@ -1197,13 +1155,13 @@ pub fn prepare_lights(
         .iter()
         .filter(|(_, _, light, _, _, _)| light.volumetric && light.spot_light_angles.is_none())
         .count()
-        .min(max_texture_cubes);
+        .min(max_texture_array_layers);
 
     let point_light_shadow_maps_count = point_lights
         .iter()
         .filter(|light| light.2.shadow_maps_enabled && light.2.spot_light_angles.is_none())
         .count()
-        .min(max_texture_cubes);
+        .min(max_texture_array_layers);
 
     let directional_volumetric_enabled_count = directional_lights
         .iter()
@@ -1290,11 +1248,6 @@ pub fn prepare_lights(
             flags |= PointLightFlags::CONTACT_SHADOWS_ENABLED;
         }
 
-        let cube_face_projection = proj::perspective_infinite_reverse(
-            core::f32::consts::FRAC_PI_2,
-            1.0,
-            light.shadow_map_near_z,
-        );
         if light.shadow_maps_enabled
             && light.volumetric
             && (index < point_light_volumetric_enabled_count
@@ -1327,19 +1280,7 @@ pub fn prepare_lights(
                     ops::tan(outer),
                 )
             }
-            None => {
-                (
-                    // For point lights: the lower-right 2x2 values of the projection matrix [2][2] [2][3] [3][2] [3][3]
-                    Vec4::new(
-                        cube_face_projection.z_axis.z,
-                        cube_face_projection.z_axis.w,
-                        cube_face_projection.w_axis.z,
-                        cube_face_projection.w_axis.w,
-                    ),
-                    // unused
-                    0.0,
-                )
-            }
+            None => (Vec4::ZERO, 0.0),
         };
 
         global_clusterable_object_meta
@@ -1457,25 +1398,17 @@ pub fn prepare_lights(
     let point_shadow_map_size = if point_light_shadow_maps_count == 0 {
         1
     } else {
-        point_light_shadow_map.size as u32
+        (point_light_shadow_map.size as u32).min(render_device.limits().max_texture_dimension_2d)
     };
 
-    // NOTE: iOS Simulator is missing CubeArray support so we use Cube instead.
-    // See https://github.com/bevyengine/bevy/pull/12052 - remove if support is added.
-    #[cfg(all(
-        not(target_abi = "sim"),
-        any(
-            not(feature = "webgl"),
-            not(target_family = "wasm"),
-            feature = "webgpu"
-        )
-    ))]
-    let point_light_view_dimension = TextureViewDimension::CubeArray;
     #[cfg(any(
-        target_abi = "sim",
-        all(feature = "webgl", target_family = "wasm", not(feature = "webgpu"))
+        not(feature = "webgl"),
+        not(target_family = "wasm"),
+        feature = "webgpu"
     ))]
-    let point_light_view_dimension = TextureViewDimension::Cube;
+    let point_light_view_dimension = TextureViewDimension::D2Array;
+    #[cfg(all(feature = "webgl", target_family = "wasm", not(feature = "webgpu")))]
+    let point_light_view_dimension = TextureViewDimension::D2;
 
     let point_light_depth_texture = texture_cache.get(
         &render_device,
@@ -1483,7 +1416,7 @@ pub fn prepare_lights(
             size: Extent3d {
                 width: point_shadow_map_size,
                 height: point_shadow_map_size,
-                depth_or_array_layers: point_light_shadow_maps_count.max(1) as u32 * 6,
+                depth_or_array_layers: point_light_shadow_maps_count.max(1) as u32,
             },
             mip_level_count: 1,
             sample_count: 1,
@@ -1570,7 +1503,7 @@ pub fn prepare_lights(
     for light_entity in point_light_entities
         .iter()
         // Lights are sorted, shadow enabled lights are first
-        .take(point_light_count.min(max_texture_cubes))
+        .take(point_light_count.min(max_texture_array_layers))
     {
         let (
             _,
@@ -1578,7 +1511,7 @@ pub fn prepare_lights(
             light,
             mut point_and_spot_light_view_entities,
             light_render_layers,
-            (point_light_frusta, _),
+            _,
         ) = point_lights.get_mut(*light_entity).unwrap();
 
         if !light.shadow_maps_enabled {
@@ -1590,54 +1523,41 @@ pub fn prepare_lights(
         }
 
         if point_and_spot_light_view_entities.0.is_empty() {
-            // For each face of a cube we spawn a light entity
-            let light_view_entities: Vec<_> = (0..6).map(|_| commands.spawn_empty().id()).collect();
+            let view_light_entity = commands.spawn_empty().id();
 
-            create_point_shadow_maps(
+            create_point_shadow_map(
                 &mut commands,
                 &mut point_light_depth_attachments,
                 &global_clusterable_object_meta,
-                (
-                    &cube_face_rotations,
-                    point_light_frusta,
-                    &light_view_entities,
-                ),
+                view_light_entity,
                 &point_light_depth_texture,
                 (light_entity, light_main_entity, light, light_render_layers),
-                point_light_shadow_map.size as u32,
+                point_shadow_map_size,
                 gpu_preprocessing_support.max_supported_mode,
             );
 
-            point_and_spot_light_view_entities.0 = light_view_entities;
+            point_and_spot_light_view_entities.0 = vec![view_light_entity];
         } else if changed_point_lights.get(*light_entity).is_ok() {
-            // Update the point shadow maps with the changes.
-            create_point_shadow_maps(
+            create_point_shadow_map(
                 &mut commands,
                 &mut point_light_depth_attachments,
                 &global_clusterable_object_meta,
-                (
-                    &cube_face_rotations,
-                    point_light_frusta,
-                    &point_and_spot_light_view_entities.0,
-                ),
+                point_and_spot_light_view_entities.0[0],
                 &point_light_depth_texture,
                 (light_entity, light_main_entity, light, light_render_layers),
-                point_light_shadow_map.size as u32,
+                point_shadow_map_size,
                 gpu_preprocessing_support.max_supported_mode,
             );
         }
 
-        // Initialize the shadow render phases. We have to do this even if we've
-        // already created the views in order to clear out old data.
-        for face_index in 0..6 {
-            let retained_view_entity =
-                RetainedViewEntity::new(*light_main_entity, None, face_index);
-            shadow_render_phases.prepare_for_new_frame(
-                retained_view_entity,
-                gpu_preprocessing_support.max_supported_mode,
-            );
-            live_shadow_mapping_lights.insert(retained_view_entity);
-        }
+        // Initialize the shadow render phase. We have to do this even if we've
+        // already created the view in order to clear out old data.
+        let retained_view_entity = RetainedViewEntity::new(*light_main_entity, None, 0);
+        shadow_render_phases.prepare_for_new_frame(
+            retained_view_entity,
+            gpu_preprocessing_support.max_supported_mode,
+        );
+        live_shadow_mapping_lights.insert(retained_view_entity);
     }
 
     // spot lights
@@ -1653,7 +1573,7 @@ pub fn prepare_lights(
             light,
             mut point_and_spot_light_view_entities,
             light_render_layers,
-            (_, spot_light_frustum),
+            spot_light_frustum,
         ) = point_lights.get_mut(*light_entity).unwrap();
 
         if !light.shadow_maps_enabled {
@@ -2117,18 +2037,17 @@ pub fn prepare_lights(
         .retain(|entity, _| live_shadow_mapping_lights.contains(entity));
 }
 
-/// Creates six point shadow maps for a `RetainedViewEntity` identified by the `light_main_entity`
-/// and the six cube face rotation indices. These shadow maps are shared across
-/// all cameras.
-fn create_point_shadow_maps(
+/// The number of octants in a point light's octahedral shadow map. Each mesh is
+/// drawn once per octant.
+pub const POINT_LIGHT_SHADOW_MAP_OCTANTS: u32 = 8;
+
+/// Creates the octahedral shadow map for a `RetainedViewEntity` identified by
+/// the `light_main_entity`. This shadow map is shared across all cameras.
+fn create_point_shadow_map(
     commands: &mut Commands,
     point_light_depth_attachments: &mut HashMap<u32, DepthStencilViewAttachment>,
     global_clusterable_object_meta: &ResMut<GlobalClusterableObjectMeta>,
-    (cube_face_rotations, point_light_frusta, light_view_entities): (
-        &Vec<Transform>,
-        Option<&CubemapFrusta>,
-        &Vec<Entity>,
-    ),
+    view_light_entity: Entity,
     point_light_depth_texture: &CachedTexture,
     (light_entity, light_main_entity, light, light_render_layers): (
         &Entity,
@@ -2143,98 +2062,96 @@ fn create_point_shadow_maps(
         .entity_to_index
         .get(light_entity)
         .unwrap();
-    // ignore scale because we don't want to effectively scale light radius and range
-    // by applying those as a view transform to shadow map rendering of objects
-    // and ignore rotation because we want the shadow map projections to align with the axes
-    let view_translation = GlobalTransform::from_translation(light.transform.translation());
+    let base_array_layer = light_index as u32;
 
-    let cube_face_projection = proj::perspective_infinite_reverse(
-        core::f32::consts::FRAC_PI_2,
-        1.0,
-        light.shadow_map_near_z,
-    );
+    let depth_attachment = point_light_depth_attachments
+        .entry(base_array_layer)
+        .or_insert_with(|| {
+            let depth_texture_view =
+                point_light_depth_texture
+                    .texture
+                    .create_view(&TextureViewDescriptor {
+                        label: Some("point_light_shadow_map_texture_view"),
+                        format: None,
+                        dimension: Some(TextureViewDimension::D2),
+                        usage: None,
+                        aspect: TextureAspect::All,
+                        base_mip_level: 0,
+                        mip_level_count: None,
+                        base_array_layer,
+                        array_layer_count: Some(1u32),
+                        swizzle: Default::default(),
+                    });
 
-    for (face_index, ((view_rotation, frustum), view_light_entity)) in cube_face_rotations
-        .iter()
-        .zip(&point_light_frusta.unwrap().frusta)
-        .zip(light_view_entities.iter().copied())
-        .enumerate()
-    {
-        let base_array_layer = (light_index * 6 + face_index) as u32;
+            DepthStencilViewAttachment::new(
+                DepthStencilViews::DepthOnly {
+                    depth_view: depth_texture_view,
+                },
+                Some(0.0),
+                None,
+            )
+        })
+        .clone();
 
-        let depth_attachment = point_light_depth_attachments
-            .entry(base_array_layer)
-            .or_insert_with(|| {
-                let depth_texture_view =
-                    point_light_depth_texture
-                        .texture
-                        .create_view(&TextureViewDescriptor {
-                            label: Some("point_light_shadow_map_texture_view"),
-                            format: None,
-                            dimension: Some(TextureViewDimension::D2),
-                            usage: None,
-                            aspect: TextureAspect::All,
-                            base_mip_level: 0,
-                            mip_level_count: None,
-                            base_array_layer,
-                            array_layer_count: Some(1u32),
-                            swizzle: Default::default(),
-                        });
+    // The vertex shader projects into each octant, so the view only needs the
+    // light's position and the bounds of its range for culling. Scale and
+    // rotation are ignored so that the octants stay aligned with the axes.
+    let center = light.transform.translation();
+    let frustum = Frustum(ViewFrustum {
+        half_spaces: [
+            Vec3::X,
+            Vec3::NEG_X,
+            Vec3::Y,
+            Vec3::NEG_Y,
+            Vec3::Z,
+            Vec3::NEG_Z,
+        ]
+        .map(|normal| HalfSpace::new(normal.extend(light.range - normal.dot(center)))),
+    });
 
-                DepthStencilViewAttachment::new(
-                    DepthStencilViews::DepthOnly {
-                        depth_view: depth_texture_view,
-                    },
-                    Some(0.0),
-                    None,
-                )
-            })
-            .clone();
+    // Point light shadow maps are shared across all cameras,
+    // so the retained view entity must not include the camera.
+    let retained_view_entity = RetainedViewEntity::new(*light_main_entity, None, 0);
 
-        // Point light shadow maps are shared across all cameras,
-        // so the retained view entity must not include the camera.
-        let retained_view_entity =
-            RetainedViewEntity::new(*light_main_entity, None, face_index as u32);
+    commands.entity(view_light_entity).insert((
+        ShadowView {
+            depth_attachment,
+            pass_name: format!("shadow_point_light_{light_index}"),
+        },
+        ExtractedView {
+            retained_view_entity,
+            viewport: UVec4::new(
+                0,
+                0,
+                point_light_shadow_map_size,
+                point_light_shadow_map_size,
+            ),
+            world_from_view: GlobalTransform::from_translation(center),
+            clip_from_world: None,
+            // The shader reads the near plane from this matrix.
+            clip_from_view: proj::perspective_infinite_reverse(
+                core::f32::consts::FRAC_PI_2,
+                1.0,
+                light.shadow_map_near_z,
+            ),
+            target_format: CORE_3D_SHADOW_MAP_FORMAT,
+            color_grading: Default::default(),
+            invert_culling: false,
+        },
+        frustum,
+        LightEntity::Point {
+            light_entity: *light_entity,
+        },
+        ViewInstanceMultiplier(POINT_LIGHT_SHADOW_MAP_OCTANTS),
+        (*light_render_layers).clone(),
+        RootNonCameraView(Core3d.intern()),
+    ));
 
-        commands.entity(view_light_entity).insert((
-            ShadowView {
-                depth_attachment,
-                pass_name: format!(
-                    "shadow_point_light_{}_{}",
-                    light_index,
-                    face_index_to_name(face_index)
-                ),
-            },
-            ExtractedView {
-                retained_view_entity,
-                viewport: UVec4::new(
-                    0,
-                    0,
-                    point_light_shadow_map_size,
-                    point_light_shadow_map_size,
-                ),
-                world_from_view: view_translation * *view_rotation,
-                clip_from_world: None,
-                clip_from_view: cube_face_projection,
-                target_format: CORE_3D_SHADOW_MAP_FORMAT,
-                color_grading: Default::default(),
-                invert_culling: false,
-            },
-            *frustum,
-            LightEntity::Point {
-                light_entity: *light_entity,
-                face_index,
-            },
-            (*light_render_layers).clone(),
-            RootNonCameraView(Core3d.intern()),
-        ));
-
-        if !matches!(
-            gpu_preprocessing_support_max_supported_mode,
-            GpuPreprocessingMode::Culling
-        ) {
-            commands.entity(view_light_entity).insert(NoIndirectDrawing);
-        }
+    if !matches!(
+        gpu_preprocessing_support_max_supported_mode,
+        GpuPreprocessingMode::Culling
+    ) {
+        commands.entity(view_light_entity).insert(NoIndirectDrawing);
     }
 }
 
@@ -2378,6 +2295,10 @@ pub fn check_views_lights_need_specialization(
         light_key.set(
             MeshPipelineKey::VIEW_PROJECTION_PERSPECTIVE,
             !is_directional_light,
+        );
+        light_key.set(
+            MeshPipelineKey::OCTAHEDRAL_SHADOW_MAP,
+            matches!(light_entity, LightEntity::Point { .. }),
         );
         if let Some(current_key) =
             light_key_cache.get_mut(&extracted_view_light.retained_view_entity)
@@ -3091,29 +3012,9 @@ fn get_shadow_map_visible_entities<'w, 's: 'w>(
                 .expect("Failed to get directional light visible entities for cascade")
                 .1
         }
-        LightEntity::Point {
-            light_entity,
-            face_index,
-        } => {
+        LightEntity::Point { light_entity } | LightEntity::Spot { light_entity } => {
             // We replace the auxiliary entity with `None`
-            // because all cubemap views for a single point light
-            // currently share the same set of visible entities.
-            let retained_view_entity = RetainedViewEntity {
-                main_entity: extracted_view_light.retained_view_entity.main_entity,
-                auxiliary_entity: None,
-                subview_index: *face_index as u32,
-            };
-            &shadow_map_visible_entities_query
-                .get(*light_entity)
-                .expect("Failed to get point light visible entities")
-                .subviews
-                .get(&retained_view_entity)
-                .expect("Failed to get point light visible entity for face")
-                .1
-        }
-        LightEntity::Spot { light_entity } => {
-            // We replace the auxiliary entity with `None`
-            // because all shadow maps for a single spot light
+            // because all shadow maps for a single point or spot light
             // currently share the same set of visible entities.
             let retained_view_entity = RetainedViewEntity {
                 main_entity: extracted_view_light.retained_view_entity.main_entity,
@@ -3122,10 +3023,10 @@ fn get_shadow_map_visible_entities<'w, 's: 'w>(
             };
             &shadow_map_visible_entities_query
                 .get(*light_entity)
-                .expect("Failed to get spot light visible entities")
+                .expect("Failed to get point or spot light visible entities")
                 .subviews
                 .get(&retained_view_entity)
-                .expect("Failed to get spot light visible entity for view")
+                .expect("Failed to get point or spot light visible entity for view")
                 .1
         }
     }
