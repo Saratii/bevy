@@ -99,12 +99,6 @@ fn setup(
         }
     }
 
-    commands.insert_resource(GlobalAmbientLight {
-        color: Color::WHITE,
-        brightness: 0.0,
-        ..default()
-    });
-
     commands.spawn((
         PointLight {
             intensity: 2000.0,

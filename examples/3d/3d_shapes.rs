@@ -32,6 +32,7 @@ fn main() {
             #[cfg(not(target_arch = "wasm32"))]
             WireframePlugin::default(),
         ))
+        .init_resource::<GlobalAmbientLight>()
         .add_systems(Startup, setup)
         .add_systems(
             Update,

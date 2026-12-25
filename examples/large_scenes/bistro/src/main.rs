@@ -119,7 +119,6 @@ pub fn main() {
 
     app.init_resource::<CameraPositions>()
         .init_resource::<FrameLowHigh>()
-        .insert_resource(GlobalAmbientLight::NONE)
         .insert_resource(args.clone())
         .insert_resource(ClearColor(Color::srgb(1.75, 1.9, 1.99)))
         .insert_resource(WinitSettings::continuous())
