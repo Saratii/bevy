@@ -3604,6 +3604,17 @@ category = "Stress Tests"
 wasm = true
 
 [[example]]
+name = "cpu_gpu_overlap"
+path = "examples/stress_tests/cpu_gpu_overlap.rs"
+doc-scrape-examples = true
+
+[package.metadata.example.cpu_gpu_overlap]
+name = "CPU GPU Overlap"
+description = "A GPU-bound scene whose render thread is also busy, to check that the render thread's work overlaps the GPU's"
+category = "Stress Tests"
+wasm = false
+
+[[example]]
 name = "many_animated_sprites"
 path = "examples/stress_tests/many_animated_sprites.rs"
 doc-scrape-examples = true
