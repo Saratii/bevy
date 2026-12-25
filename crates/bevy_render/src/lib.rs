@@ -455,6 +455,27 @@ impl Plugin for RenderPlugin {
             render_app.init_resource::<AppFunctionRegistry>();
 
             render_app.add_schedule(RenderGraph::base_schedule());
+            // LOCAL MEASUREMENT ONLY
+            render_app.add_systems(
+                RenderStartup,
+                |mut commands: Commands,
+                 device: Res<renderer::RenderDevice>,
+                 queue: Res<renderer::RenderQueue>| {
+                    if let Some(timing) = renderer::frame_timing::FrameTiming::new(&device, &queue)
+                    {
+                        commands.insert_resource(timing);
+                    }
+                },
+            );
+            render_app.add_systems(
+                RenderGraph,
+                renderer::frame_timing::frame_timing_begin
+                    .in_set(renderer::RenderGraphSystems::Begin),
+            );
+            render_app.add_systems(
+                Render,
+                renderer::frame_timing::spin.in_set(RenderSystems::Queue),
+            );
 
             render_app.init_schedule(RenderStartup);
             render_app

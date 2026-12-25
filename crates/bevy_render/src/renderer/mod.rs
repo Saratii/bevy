@@ -1,5 +1,6 @@
 #[cfg(feature = "raw_vulkan_init")]
 pub mod raw_vulkan_init;
+pub mod frame_timing;
 mod render_context;
 mod render_device;
 mod wgpu_wrapper;
@@ -151,6 +152,8 @@ pub fn render_system(
             acquire_state,
             &windows_to_present,
         );
+
+        frame_timing::frame_timing_end(world); // LOCAL MEASUREMENT ONLY
 
         if let Ok((_, mut windows, render_queue)) = present_state.get_mut(world) {
             for entity in windows_to_present {
