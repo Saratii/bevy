@@ -10,6 +10,11 @@
 //! for the GPU before doing its work, the GPU sits idle for that long every
 //! frame and the frame time rises by the same amount.
 //!
+//! [`SwapChainAcquireMode`] decides which of the two happens, as acquiring the
+//! window's next swap chain texture is what waits for the GPU. Pass
+//! `--switch-every 5` to switch between the modes every five seconds and log the
+//! frame time of each.
+//!
 //! To measure performance realistically, run this with the `stress-test` profile:
 //! `cargo run --profile stress-test --example cpu_gpu_overlap`
 //!
@@ -20,6 +25,7 @@ use argh::FromArgs;
 use bevy::{
     light::{NotShadowCaster, NotShadowReceiver},
     prelude::*,
+    render::view::SwapChainAcquireMode,
     window::{PresentMode, WindowResolution},
     winit::WinitSettings,
 };
@@ -38,6 +44,14 @@ struct Args {
     /// whether to wait for vertical sync.
     #[argh(switch)]
     vsync: bool,
+
+    /// whether to start with `SwapChainAcquireMode::Early` instead of `Late`.
+    #[argh(switch)]
+    early_acquire: bool,
+
+    /// if above zero, switch between early and late acquiring every this many seconds.
+    #[argh(option, default = "0.0")]
+    switch_every: f32,
 
     /// seconds between reports of the average frame time.
     #[argh(option, default = "2.0")]
@@ -65,6 +79,11 @@ fn main() {
             ..default()
         }))
         .insert_resource(WinitSettings::continuous())
+        .insert_resource(if args.early_acquire {
+            SwapChainAcquireMode::Early
+        } else {
+            SwapChainAcquireMode::Late
+        })
         .insert_resource(args)
         .add_systems(Startup, setup)
         .add_systems(Update, (rotate_cubes, report_frame_time))
@@ -150,22 +169,50 @@ fn rotate_cubes(time: Res<Time>, mut cubes: Query<&mut Transform, With<Cube>>) {
         .for_each(|mut transform| transform.rotate(rotation));
 }
 
-/// Logs the average frame time over the last [`Args::report_every`] seconds.
+#[derive(Default)]
+struct FrameTimes {
+    /// Seconds since the acquire mode last changed.
+    in_mode: f32,
+    /// Seconds and frames measured since the last report.
+    elapsed: f32,
+    frames: u32,
+}
+
+/// Seconds left out after switching modes, while the frames already in flight
+/// finish.
+const SETTLE_SECONDS: f32 = 0.5;
+
+/// Logs the average frame time over the last [`Args::report_every`] seconds,
+/// and switches the acquire mode every [`Args::switch_every`] seconds.
 fn report_frame_time(
     time: Res<Time<Real>>,
     args: Res<Args>,
-    mut elapsed: Local<f32>,
-    mut frames: Local<u32>,
+    mut mode: ResMut<SwapChainAcquireMode>,
+    mut times: Local<FrameTimes>,
 ) {
-    *elapsed += time.delta_secs();
-    *frames += 1;
-    if *elapsed >= args.report_every {
+    let delta = time.delta_secs();
+    times.in_mode += delta;
+    if times.in_mode > SETTLE_SECONDS {
+        times.elapsed += delta;
+        times.frames += 1;
+    }
+
+    let switch = args.switch_every > 0.0 && times.in_mode >= args.switch_every;
+    if (times.elapsed >= args.report_every || switch) && times.frames > 0 {
         info!(
-            "frame time {:.2} ms ({} frames)",
-            *elapsed * 1000.0 / *frames as f32,
-            *frames
+            "{:?} acquire: frame time {:.2} ms ({} frames)",
+            *mode,
+            times.elapsed * 1000.0 / times.frames as f32,
+            times.frames
         );
-        *elapsed = 0.0;
-        *frames = 0;
+        times.elapsed = 0.0;
+        times.frames = 0;
+    }
+    if switch {
+        *mode = match *mode {
+            SwapChainAcquireMode::Late => SwapChainAcquireMode::Early,
+            SwapChainAcquireMode::Early => SwapChainAcquireMode::Late,
+        };
+        times.in_mode = 0.0;
     }
 }

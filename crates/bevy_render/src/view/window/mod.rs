@@ -5,14 +5,17 @@ use crate::{
     view::display_target::prepare_view_display_targets,
 };
 use crate::{
-    render_resource::{SurfaceTexture, TextureView},
+    extract_resource::ExtractResourcePlugin,
+    render_resource::{SurfaceTexture, Texture, TextureView},
     renderer::{RenderAdapter, RenderDevice, RenderInstance},
     Extract, ExtractSchedule, MainWorld, Render, RenderApp, RenderSystems,
 };
 use bevy_app::{App, Plugin};
 use bevy_ecs::prelude::*;
-use bevy_ecs::system::RunSystemOnce;
+use bevy_ecs::system::{RunSystemOnce, SystemState};
+use bevy_extract_macros::ExtractResource;
 use bevy_log::{debug, info, info_once, warn, warn_once};
+use bevy_reflect::{std_traits::ReflectDefault, Reflect};
 use bevy_utils::default;
 use bevy_window::{
     CompositeAlphaMode, DisplayTarget, PresentMode, PrimaryWindow, RawHandleWrapper,
@@ -20,7 +23,8 @@ use bevy_window::{
 };
 use core::num::NonZero;
 use wgpu::{
-    SurfaceConfiguration, SurfaceTargetUnsafe, TextureFormat, TextureUsages, TextureViewDescriptor,
+    CommandEncoderDescriptor, Extent3d, SurfaceConfiguration, SurfaceTargetUnsafe,
+    TextureDescriptor, TextureDimension, TextureFormat, TextureUsages, TextureViewDescriptor,
 };
 
 pub mod screenshot;
@@ -31,7 +35,11 @@ pub struct WindowRenderPlugin;
 
 impl Plugin for WindowRenderPlugin {
     fn build(&self, app: &mut App) {
-        app.add_plugins(ScreenshotPlugin);
+        app.add_plugins((
+            ScreenshotPlugin,
+            ExtractResourcePlugin::<SwapChainAcquireMode>::default(),
+        ))
+        .init_resource::<SwapChainAcquireMode>();
 
         // We need to sync the window entity in the render world
         // We can't use [`SyncComponentPlugin`] because it would introduce `bevy_render` as
@@ -55,6 +63,7 @@ impl Plugin for WindowRenderPlugin {
 
         if let Some(render_app) = app.get_sub_app_mut(RenderApp) {
             render_app
+                .init_resource::<SwapChainAcquireMode>()
                 .add_systems(
                     ExtractSchedule,
                     (
@@ -78,6 +87,39 @@ impl Plugin for WindowRenderPlugin {
     }
 }
 
+/// When the swap chain texture of a window is acquired from its surface.
+///
+/// Acquiring the next swap chain texture can block until the GPU has finished an
+/// earlier frame. Whatever the render thread does after acquiring waits for it,
+/// and while the render thread prepares and records the frame, the GPU has
+/// nothing to do.
+#[derive(Resource, ExtractResource, Clone, Copy, Debug, Default, PartialEq, Eq, Reflect)]
+#[reflect(Resource, Default, Debug, PartialEq, Clone)]
+#[extract_app(RenderApp)]
+pub enum SwapChainAcquireMode {
+    /// Render the window into a texture of its own, then acquire the swap chain
+    /// texture right before presenting and copy the window into it.
+    ///
+    /// The render thread prepares, records and submits the whole frame before
+    /// it can be made to wait, so the GPU works on that frame while it waits.
+    /// This costs a copy of the window each frame and the memory of one more
+    /// window-sized texture.
+    ///
+    /// Windows whose surface cannot be copied into acquire early instead.
+    #[default]
+    Late,
+    /// Acquire the swap chain texture before preparing the frame, and render
+    /// straight into it.
+    Early,
+}
+
+/// The texture a window is rendered into with [`SwapChainAcquireMode::Late`].
+struct OffscreenWindowTexture {
+    texture: Texture,
+    view: TextureView,
+    view_format: TextureFormat,
+}
+
 #[derive(Component)]
 pub struct ExtractedWindow {
     pub physical_width: u32,
@@ -86,7 +128,8 @@ pub struct ExtractedWindow {
     pub desired_maximum_frame_latency: Option<NonZero<u32>>,
     /// Note: this will not always be the swap chain texture view. When taking a screenshot,
     /// this will point to an alternative texture instead to allow for copying the render result
-    /// to CPU memory.
+    /// to CPU memory. With [`SwapChainAcquireMode::Late`] it points to a texture the window is
+    /// rendered into, which is copied into the swap chain texture right before presenting.
     pub swap_chain_texture_view: Option<TextureView>,
     pub swap_chain_texture: Option<SurfaceTexture>,
     pub swap_chain_texture_format: Option<TextureFormat>,
@@ -114,6 +157,11 @@ pub struct ExtractedWindow {
     /// On Wayland, windows must present at least once before they are shown.
     /// See <https://wayland.app/protocols/xdg-shell#xdg_surface>
     pub needs_initial_present: bool,
+    /// The texture this window is rendered into with [`SwapChainAcquireMode::Late`].
+    offscreen_texture: Option<OffscreenWindowTexture>,
+    /// Whether this frame renders into [`Self::offscreen_texture`], which is to be copied into
+    /// the swap chain texture before presenting.
+    present_offscreen: bool,
 }
 
 impl ExtractedWindow {
@@ -138,6 +186,57 @@ impl ExtractedWindow {
 
     fn has_swapchain_texture(&self) -> bool {
         self.swap_chain_texture_view.is_some() && self.swap_chain_texture.is_some()
+    }
+
+    /// Makes this frame render into [`Self::offscreen_texture`], creating it if it does not
+    /// match the surface.
+    fn set_offscreen_texture(&mut self, render_device: &RenderDevice, surface_data: &SurfaceData) {
+        let configuration = &surface_data.configuration;
+        let view_format = surface_data
+            .texture_view_format
+            .unwrap_or(configuration.format);
+        let matches_surface = self.offscreen_texture.as_ref().is_some_and(|offscreen| {
+            offscreen.texture.width() == configuration.width
+                && offscreen.texture.height() == configuration.height
+                && offscreen.texture.format() == configuration.format
+                && offscreen.view_format == view_format
+        });
+        if !matches_surface {
+            // Free the old texture before creating the new one.
+            self.offscreen_texture = None;
+            let texture = render_device.create_texture(&TextureDescriptor {
+                label: Some("window_offscreen_texture"),
+                size: Extent3d {
+                    width: configuration.width,
+                    height: configuration.height,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: TextureDimension::D2,
+                format: configuration.format,
+                usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::COPY_SRC,
+                view_formats: &configuration.view_formats,
+                texture_binding_view_dimension: None,
+            });
+            let view = texture.create_view(&TextureViewDescriptor {
+                label: Some("window_offscreen_texture_view"),
+                format: Some(view_format),
+                ..default()
+            });
+            self.offscreen_texture = Some(OffscreenWindowTexture {
+                texture,
+                view,
+                view_format,
+            });
+        }
+        let Some(offscreen) = &self.offscreen_texture else {
+            return;
+        };
+        self.swap_chain_texture_view = Some(offscreen.view.clone());
+        self.swap_chain_texture_view_format = Some(view_format);
+        self.swap_chain_texture_format = Some(configuration.format);
+        self.present_offscreen = true;
     }
 
     pub fn present(&mut self, queue: &RenderQueue) {
@@ -200,6 +299,8 @@ fn extract_windows(
                     color_space_request_changed: false,
                     resolved_color_space: None,
                     needs_initial_present: true,
+                    offscreen_texture: None,
+                    present_offscreen: false,
                 },
                 handle.clone(),
             ));
@@ -408,12 +509,16 @@ fn color_space_lost(
 
 /// (re)configures window surfaces, and obtains a swapchain texture for rendering.
 ///
-/// NOTE: `get_current_texture` in `prepare_windows` can take a long time if the GPU workload is
-/// the performance bottleneck. This can be seen in profiles as multiple prepare-set systems all
-/// taking an unusually long time to complete, and all finishing at about the same time as the
-/// `prepare_windows` system. Improvements in bevy are planned to avoid this happening when it
-/// should not but it will still happen as it is easy for a user to create a large GPU workload
-/// relative to the GPU performance and/or CPU workload.
+/// With [`SwapChainAcquireMode::Late`], it gives each window a texture of its own to render into
+/// instead, and the swap chain texture is acquired right before presenting.
+///
+/// NOTE: `get_current_texture` can take a long time if the GPU workload is the performance
+/// bottleneck. With [`SwapChainAcquireMode::Early`], this can be seen in profiles as multiple
+/// prepare-set systems all taking an unusually long time to complete, and all finishing at about
+/// the same time as the `prepare_windows` system. With [`SwapChainAcquireMode::Late`], it is the
+/// `present_frames` span of [`render_system`](crate::renderer::render_system) that takes long.
+/// It will still happen, as it is easy for a user to create a large GPU workload relative to the
+/// GPU performance and/or CPU workload.
 /// This can be caused by many reasons, but several of them are:
 /// - GPU workload is more than your current GPU can manage
 /// - Error / performance bug in your custom shaders
@@ -432,9 +537,12 @@ pub fn prepare_windows(
     render_device: Res<RenderDevice>,
     render_adapter: Res<RenderAdapter>,
     sorted_cameras: Res<crate::camera::SortedCameras>,
+    acquire_mode: Res<SwapChainAcquireMode>,
     #[cfg(target_os = "linux")] render_instance: Res<RenderInstance>,
 ) {
     for (main_entity, mut window, maybe_surface_data) in &mut windows {
+        window.present_offscreen = false;
+
         // Skip acquiring a swap-chain texture for windows that no camera
         // targets. This avoids a wasted clear pass in
         // `handle_uncovered_swap_chains` that triggers a DMA-fence fd leak on
@@ -454,6 +562,19 @@ pub fn prepare_windows(
             continue;
         };
 
+        if *acquire_mode == SwapChainAcquireMode::Late
+            && surface_data
+                .configuration
+                .usage
+                .contains(TextureUsages::COPY_DST)
+        {
+            // Give back a texture acquired early that was not presented.
+            drop(window.swap_chain_texture.take());
+            window.set_offscreen_texture(&render_device, &surface_data);
+            continue;
+        }
+        window.offscreen_texture = None;
+
         // We didn't present the previous frame, so we can keep using our existing swapchain texture.
         if window.has_swapchain_texture()
             && !window.size_changed
@@ -463,73 +584,164 @@ pub fn prepare_windows(
             continue;
         }
 
-        // A recurring issue is hitting `wgpu::SurfaceError::Timeout` on certain Linux
-        // mesa driver implementations. This seems to be a quirk of some drivers.
-        // We'd rather keep panicking when not on Linux mesa, because in those case,
-        // the `Timeout` is still probably the symptom of a degraded unrecoverable
-        // application state.
-        // see https://github.com/bevyengine/bevy/pull/5957
-        // and https://github.com/gfx-rs/wgpu/issues/1218
-        #[cfg(target_os = "linux")]
-        let may_erroneously_timeout = || {
-            bevy_tasks::IoTaskPool::get().scope(|scope| {
-                scope.spawn(async {
-                    render_instance
-                        .enumerate_adapters(wgpu::Backends::VULKAN)
-                        .await
-                        .iter()
-                        .any(|adapter| {
-                            let name = adapter.get_info().name;
-                            name.starts_with("Radeon")
-                                || name.starts_with("AMD")
-                                || name.starts_with("Intel")
-                        })
-                });
-            })[0]
-        };
-
-        let surface = &surface_data.surface;
-        match surface.get_current_texture() {
-            wgpu::CurrentSurfaceTexture::Success(surface_texture)
-            | wgpu::CurrentSurfaceTexture::Suboptimal(surface_texture) => {
-                window.set_swapchain_texture(surface_texture, surface_data.texture_view_format);
-            }
+        if let Some(frame) = acquire_surface_texture(
+            &mut window,
+            &mut surface_data,
+            &render_device,
+            &render_adapter,
             #[cfg(target_os = "linux")]
-            wgpu::CurrentSurfaceTexture::Timeout if may_erroneously_timeout() => {
-                bevy_log::trace!(
-                    "Couldn't get swap chain texture. This is probably a quirk \
-                        of your Linux GPU driver, so it can be safely ignored."
-                );
-            }
-            wgpu::CurrentSurfaceTexture::Outdated => {
-                // wgpu reports `Outdated` when the underlying surface changed, which
-                // includes its color spaces.
-                let caps = surface_data.surface.get_capabilities(&render_adapter);
-                if surface_data.renegotiate(&caps, &window.display_target, false) {
-                    window.resolved_color_space = Some(surface_data.resolved_color_space);
-                }
-                let surface = &surface_data.surface;
-                render_device.configure_surface(surface, &surface_data.configuration);
-                let frame = match surface.get_current_texture() {
-                    wgpu::CurrentSurfaceTexture::Success(surface_texture)
-                    | wgpu::CurrentSurfaceTexture::Suboptimal(surface_texture) => surface_texture,
-                    variant => {
-                        // This is a common occurrence on X11 and Xwayland with NVIDIA drivers
-                        // when opening and resizing the window.
-                        warn!(
-                            "Couldn't get swap chain texture after configuring. Cause: '{variant:?}'"
-                        );
-                        continue;
-                    }
-                };
-                window.set_swapchain_texture(frame, surface_data.texture_view_format);
-            }
-            wgpu::CurrentSurfaceTexture::Occluded => {}
-            other => {
-                bevy_log::error!("Couldn't get swap chain texture: {other:?}");
-            }
+            &render_instance,
+        ) {
+            window.set_swapchain_texture(frame, surface_data.texture_view_format);
         }
         window.swap_chain_texture_format = Some(surface_data.configuration.format);
+    }
+}
+
+/// Acquires the next texture of the window's surface. If the surface is outdated, it is
+/// reconfigured and acquired once more.
+fn acquire_surface_texture(
+    window: &mut ExtractedWindow,
+    surface_data: &mut SurfaceData,
+    render_device: &RenderDevice,
+    render_adapter: &RenderAdapter,
+    #[cfg(target_os = "linux")] render_instance: &RenderInstance,
+) -> Option<wgpu::SurfaceTexture> {
+    // A recurring issue is hitting `wgpu::SurfaceError::Timeout` on certain Linux
+    // mesa driver implementations. This seems to be a quirk of some drivers.
+    // We'd rather keep panicking when not on Linux mesa, because in those case,
+    // the `Timeout` is still probably the symptom of a degraded unrecoverable
+    // application state.
+    // see https://github.com/bevyengine/bevy/pull/5957
+    // and https://github.com/gfx-rs/wgpu/issues/1218
+    #[cfg(target_os = "linux")]
+    let may_erroneously_timeout = || {
+        bevy_tasks::IoTaskPool::get().scope(|scope| {
+            scope.spawn(async {
+                render_instance
+                    .enumerate_adapters(wgpu::Backends::VULKAN)
+                    .await
+                    .iter()
+                    .any(|adapter| {
+                        let name = adapter.get_info().name;
+                        name.starts_with("Radeon")
+                            || name.starts_with("AMD")
+                            || name.starts_with("Intel")
+                    })
+            });
+        })[0]
+    };
+
+    match surface_data.surface.get_current_texture() {
+        wgpu::CurrentSurfaceTexture::Success(surface_texture)
+        | wgpu::CurrentSurfaceTexture::Suboptimal(surface_texture) => Some(surface_texture),
+        #[cfg(target_os = "linux")]
+        wgpu::CurrentSurfaceTexture::Timeout if may_erroneously_timeout() => {
+            bevy_log::trace!(
+                "Couldn't get swap chain texture. This is probably a quirk \
+                    of your Linux GPU driver, so it can be safely ignored."
+            );
+            None
+        }
+        wgpu::CurrentSurfaceTexture::Outdated => {
+            // wgpu reports `Outdated` when the underlying surface changed, which
+            // includes its color spaces.
+            let caps = surface_data.surface.get_capabilities(render_adapter);
+            if surface_data.renegotiate(&caps, &window.display_target, false) {
+                window.resolved_color_space = Some(surface_data.resolved_color_space);
+            }
+            let surface = &surface_data.surface;
+            render_device.configure_surface(surface, &surface_data.configuration);
+            match surface.get_current_texture() {
+                wgpu::CurrentSurfaceTexture::Success(surface_texture)
+                | wgpu::CurrentSurfaceTexture::Suboptimal(surface_texture) => Some(surface_texture),
+                variant => {
+                    // This is a common occurrence on X11 and Xwayland with NVIDIA drivers
+                    // when opening and resizing the window.
+                    warn!(
+                        "Couldn't get swap chain texture after configuring. Cause: '{variant:?}'"
+                    );
+                    None
+                }
+            }
+        }
+        wgpu::CurrentSurfaceTexture::Occluded => None,
+        other => {
+            bevy_log::error!("Couldn't get swap chain texture: {other:?}");
+            None
+        }
+    }
+}
+
+/// The windows [`acquire_late_swap_chain_textures`] reads.
+pub(crate) type AcquireLateSwapChainTexturesState<'w, 's> =
+    Query<'w, 's, (&'s mut ExtractedWindow, &'s mut SurfaceData)>;
+
+/// For each of `windows` rendered into its own texture this frame
+/// ([`SwapChainAcquireMode::Late`]), acquires the swap chain texture and copies the window
+/// into it, ready for [`ExtractedWindow::present`].
+///
+/// Runs after the frame has been submitted, so that the GPU works on it while acquiring waits.
+pub(crate) fn acquire_late_swap_chain_textures(
+    world: &mut World,
+    state: &mut SystemState<AcquireLateSwapChainTexturesState>,
+    windows: &[Entity],
+) {
+    let render_device = world.resource::<RenderDevice>().clone();
+    let render_adapter = world.resource::<RenderAdapter>().clone();
+    let render_queue = world.resource::<RenderQueue>().clone();
+    #[cfg(target_os = "linux")]
+    let render_instance = world.resource::<RenderInstance>().clone();
+
+    let Ok(mut query) = state.get_mut(world) else {
+        return;
+    };
+    let mut encoder = None;
+    for &entity in windows {
+        let Ok((mut window, mut surface_data)) = query.get_mut(entity) else {
+            continue;
+        };
+        if !core::mem::take(&mut window.present_offscreen) {
+            continue;
+        }
+        let Some(frame) = acquire_surface_texture(
+            &mut window,
+            &mut surface_data,
+            &render_device,
+            &render_adapter,
+            #[cfg(target_os = "linux")]
+            &render_instance,
+        ) else {
+            continue;
+        };
+        let Some(offscreen) = &window.offscreen_texture else {
+            continue;
+        };
+        // Reconfiguring an outdated surface can change its format. The next frame renders in the
+        // new one; this one is dropped.
+        if frame.texture.format() != offscreen.texture.format() {
+            continue;
+        }
+        let size = Extent3d {
+            width: frame.texture.width().min(offscreen.texture.width()),
+            height: frame.texture.height().min(offscreen.texture.height()),
+            depth_or_array_layers: 1,
+        };
+        encoder
+            .get_or_insert_with(|| {
+                render_device.create_command_encoder(&CommandEncoderDescriptor {
+                    label: Some("copy_to_swap_chain"),
+                })
+            })
+            .copy_texture_to_texture(
+                offscreen.texture.as_image_copy(),
+                frame.texture.as_image_copy(),
+                size,
+            );
+        window.swap_chain_texture = Some(SurfaceTexture::from(frame));
+    }
+    if let Some(encoder) = encoder {
+        render_queue.submit([encoder.finish()]);
     }
 }
 
@@ -832,7 +1044,8 @@ pub fn create_surfaces(
                 color_space: negotiated.color_space,
                 width: window.physical_width,
                 height: window.physical_height,
-                usage: TextureUsages::RENDER_ATTACHMENT,
+                // `COPY_DST` lets `SwapChainAcquireMode::Late` copy the window into the surface.
+                usage: TextureUsages::RENDER_ATTACHMENT | (caps.usages & TextureUsages::COPY_DST),
                 present_mode,
                 desired_maximum_frame_latency: window
                     .desired_maximum_frame_latency

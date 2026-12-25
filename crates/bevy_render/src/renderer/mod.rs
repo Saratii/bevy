@@ -14,7 +14,10 @@ pub(crate) use wgpu_wrapper::wgpu_wrapper;
 use crate::{
     settings::{RenderResources, WgpuSettings, WgpuSettingsPriority},
     sync_world::MainEntity,
-    view::{screenshot::SubmitScreenshotCommandsState, ExtractedWindow, ViewTarget},
+    view::{
+        screenshot::SubmitScreenshotCommandsState, window::AcquireLateSwapChainTexturesState,
+        ExtractedWindow, ViewTarget,
+    },
 };
 use bevy_camera::NormalizedRenderTarget;
 use bevy_ecs::schedule::ScheduleLabel;
@@ -83,9 +86,10 @@ pub fn render_system(
     world: &mut World,
     present_state: &mut SystemState<(
         Query<(&ViewTarget, &ExtractedCamera)>,
-        Query<(MainEntity, &mut ExtractedWindow)>,
+        Query<(Entity, MainEntity, &mut ExtractedWindow)>,
         Res<RenderQueue>,
     )>,
+    acquire_state: &mut SystemState<AcquireLateSwapChainTexturesState>,
     screenshot_state: &mut SystemState<SubmitScreenshotCommandsState>,
 ) {
     #[cfg(feature = "trace")]
@@ -122,16 +126,35 @@ pub fn render_system(
         #[cfg(feature = "trace")]
         let _span = info_span!("present_frames").entered();
 
-        if let Ok((views, mut windows, render_queue)) = present_state.get_mut(world) {
-            for (window_entity, mut window) in &mut windows {
-                let view_needs_present = views.iter().any(|(view_target, camera)| {
-                    matches!(
-                        camera.target,
-                        Some(NormalizedRenderTarget::Window(w)) if w.entity() == window_entity
-                    ) && view_target.needs_present()
-                });
+        let windows_to_present: Vec<Entity> = match present_state.get_mut(world) {
+            Ok((views, windows, _)) => windows
+                .iter()
+                .filter(|(_, window_entity, window)| {
+                    let view_needs_present = views.iter().any(|(view_target, camera)| {
+                        matches!(
+                            camera.target,
+                            Some(NormalizedRenderTarget::Window(w)) if w.entity() == *window_entity
+                        ) && view_target.needs_present()
+                    });
+                    view_needs_present || window.needs_initial_present
+                })
+                .map(|(entity, ..)| entity)
+                .collect(),
+            Err(_) => Vec::new(),
+        };
 
-                if view_needs_present || window.needs_initial_present {
+        // With `SwapChainAcquireMode::Late`, the frame was rendered into textures of the windows'
+        // own and submitted. Only now acquire the swap chain textures and copy into them, so the
+        // GPU works on the frame while acquiring waits for an earlier one.
+        crate::view::window::acquire_late_swap_chain_textures(
+            world,
+            acquire_state,
+            &windows_to_present,
+        );
+
+        if let Ok((_, mut windows, render_queue)) = present_state.get_mut(world) {
+            for entity in windows_to_present {
+                if let Ok((_, _, mut window)) = windows.get_mut(entity) {
                     window.present(&render_queue);
                     window.needs_initial_present = false;
                 }
