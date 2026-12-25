@@ -46,7 +46,7 @@ bevy_platform = { path = "../crates/bevy_platform", optional = true, default-fea
   "std",
   "bytemuck",
 ] }
-wgpu-types = { version = "30", optional = true, default-features = false }
+wgpu-types = { version = "31", optional = true, default-features = false }
 
 # Other crates
 glam = { version = "0.34.2", default-features = false, features = [
