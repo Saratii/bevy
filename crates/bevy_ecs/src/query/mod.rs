@@ -1137,7 +1137,7 @@ mod tests {
 
             *tick = tick.wrapping_add(CHECK_TICK_THRESHOLD);
 
-            assert!(world.check_change_ticks().is_some());
+            assert!(world.check_change_ticks());
         }
 
         /// A newly created table must detect changes even when the world tick is far from zero.
@@ -1179,7 +1179,7 @@ mod tests {
 
             *world.change_tick.get_mut() = (1 << 31) + 1000;
 
-            assert!(world.check_change_ticks().is_some());
+            assert!(world.check_change_ticks());
 
             world.last_change_tick = world.change_tick();
             world.increment_change_tick();
@@ -1204,7 +1204,7 @@ mod tests {
             // Row ticks are now older than half the range, but not clamped.
             *world.change_tick.get_mut() = (1 << 31) + 1000;
 
-            assert!(world.check_change_ticks().is_some());
+            assert!(world.check_change_ticks());
 
             world.last_change_tick = world.change_tick();
             world.increment_change_tick();
